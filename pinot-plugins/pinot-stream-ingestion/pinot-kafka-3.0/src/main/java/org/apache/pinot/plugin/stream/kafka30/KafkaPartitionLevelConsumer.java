@@ -29,6 +29,7 @@ import org.apache.kafka.common.header.Header;
 import org.apache.kafka.common.header.Headers;
 import org.apache.kafka.common.utils.Bytes;
 import org.apache.pinot.plugin.stream.kafka.KafkaMessageBatch;
+import org.apache.pinot.plugin.stream.kafka.KafkaPartitionLevelStreamConfig;
 import org.apache.pinot.plugin.stream.kafka.KafkaStreamConfigProperties;
 import org.apache.pinot.plugin.stream.kafka.KafkaStreamMessageMetadata;
 import org.apache.pinot.spi.data.readers.GenericRow;
@@ -47,7 +48,15 @@ public class KafkaPartitionLevelConsumer extends KafkaPartitionLevelConnectionHa
     implements PartitionGroupConsumer {
   private static final Logger LOGGER = LoggerFactory.getLogger(KafkaPartitionLevelConsumer.class);
 
-  private long _lastFetchedOffset = -1;
+  // Offset the consumer is positioned to read next. -1 means the consumer has not been positioned yet.
+  private long _nextReadOffset = -1;
+  // The caller's start offset on the previous fetch. This distinguishes repeated calls after an empty fetch, where
+  // Kafka may have advanced past filtered control or aborted records, from an explicit caller-requested seek.
+  private long _lastFetchStartOffset = Long.MIN_VALUE;
+  // A repeated start offset after a non-empty fetch means the caller did not process the prefetched records, so they
+  // must be replayed. A repeated start offset after an empty fetch must preserve Kafka's internal progress.
+  private boolean _lastFetchReturnedRecords;
+  private final boolean _isReadCommitted = isReadCommitted(_config);
 
   public KafkaPartitionLevelConsumer(String clientId, StreamConfig streamConfig, int partition) {
     super(clientId, streamConfig, partition);
@@ -64,24 +73,26 @@ public class KafkaPartitionLevelConsumer extends KafkaPartitionLevelConnectionHa
     if (LOGGER.isDebugEnabled()) {
       LOGGER.debug("Polling partition: {}, startOffset: {}, timeout: {}ms", _topicPartition, startOffset, timeoutMs);
     }
-    if (_lastFetchedOffset < 0 || _lastFetchedOffset != startOffset - 1) {
+    boolean repeatedStartOffsetAfterEmptyFetch = startOffset == _lastFetchStartOffset && !_lastFetchReturnedRecords;
+    if (_nextReadOffset < 0 || (startOffset != _nextReadOffset && !repeatedStartOffsetAfterEmptyFetch)) {
       if (LOGGER.isDebugEnabled()) {
         LOGGER.debug("Seeking to offset: {}", startOffset);
       }
       _consumer.seek(_topicPartition, startOffset);
+      _nextReadOffset = startOffset;
     }
 
     ConsumerRecords<String, Bytes> consumerRecords = _consumer.poll(Duration.ofMillis(timeoutMs));
     List<ConsumerRecord<String, Bytes>> records = consumerRecords.records(_topicPartition);
+    _lastFetchStartOffset = startOffset;
+    _lastFetchReturnedRecords = !records.isEmpty();
     List<BytesStreamMessage> filteredRecords = new ArrayList<>(records.size());
     long firstOffset = -1;
-    long offsetOfNextBatch = startOffset;
     StreamMessageMetadata lastMessageMetadata = null;
     long batchSizeInBytes = 0;
     if (!records.isEmpty()) {
       firstOffset = records.get(0).offset();
-      _lastFetchedOffset = records.get(records.size() - 1).offset();
-      offsetOfNextBatch = _lastFetchedOffset + 1;
+      _nextReadOffset = records.get(records.size() - 1).offset() + 1;
       for (ConsumerRecord<String, Bytes> record : records) {
         StreamMessageMetadata messageMetadata = extractMessageMetadata(record);
         Bytes message = record.value();
@@ -97,18 +108,35 @@ public class KafkaPartitionLevelConsumer extends KafkaPartitionLevelConnectionHa
         }
         lastMessageMetadata = messageMetadata;
       }
+    } else if (_isReadCommitted) {
+      // Kafka can advance its internal position while returning no user-visible records, for example when it filters
+      // aborted transactional records. Preserve that progress so the next call does not seek back into the filtered
+      // region. The bounded position call keeps fetchMessages within the configured timeout contract.
+      long currentPosition;
+      try {
+        currentPosition = _consumer.position(_topicPartition, Duration.ofMillis(timeoutMs));
+      } catch (Exception e) {
+        if (LOGGER.isDebugEnabled()) {
+          LOGGER.debug("Failed to read consumer position after empty poll on {}", _topicPartition, e);
+        }
+        currentPosition = _nextReadOffset;
+      }
+      if (currentPosition > _nextReadOffset) {
+        _nextReadOffset = currentPosition;
+      }
     }
 
-    // In case read_committed is enabled, the messages consumed are not guaranteed to have consecutive offsets.
-    // TODO: A better solution would be to fetch earliest offset from topic and see if it is greater than startOffset.
-    // However, this would require and additional call to Kafka which we want to avoid.
-    boolean hasDataLoss = false;
-    if (_config.getKafkaIsolationLevel() == null || _config.getKafkaIsolationLevel()
-        .equals(KafkaStreamConfigProperties.LowLevelConsumer.KAFKA_ISOLATION_LEVEL_READ_UNCOMMITTED)) {
-      hasDataLoss = firstOffset > startOffset;
-    }
+    long offsetOfNextBatch = _nextReadOffset;
+    // Offset gaps are expected under read_committed because Kafka filters aborted transactional records.
+    boolean hasDataLoss = !_isReadCommitted && firstOffset > startOffset;
     return new KafkaMessageBatch(filteredRecords, records.size(), offsetOfNextBatch, firstOffset, lastMessageMetadata,
         hasDataLoss, batchSizeInBytes);
+  }
+
+  private static boolean isReadCommitted(KafkaPartitionLevelStreamConfig config) {
+    String level = config.getKafkaIsolationLevel();
+    return level != null
+        && !level.equals(KafkaStreamConfigProperties.LowLevelConsumer.KAFKA_ISOLATION_LEVEL_READ_UNCOMMITTED);
   }
 
   private StreamMessageMetadata extractMessageMetadata(ConsumerRecord<String, Bytes> record) {
