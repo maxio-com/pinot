@@ -434,6 +434,14 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
 
   private void handleTransientStreamErrors(Exception e)
       throws Exception {
+    // stop() interrupts the consumer thread, so a deliberate stop surfaces here as an interrupt-caused exception from
+    // the stream consumer. That is not a stream error: metering it reports a phantom consumption exception, and
+    // recreating a consumer we are about to close only fails again because the interrupt flag is still set (the close
+    // logs ERROR "Failed to close fetcher"). consumeLoop() exits on _shouldStop, so returning here is enough.
+    if (_shouldStop && (e instanceof InterruptedException || e.getCause() instanceof InterruptedException)) {
+      _segmentLogger.debug("Interrupted to stop consumption", e);
+      return;
+    }
     _consecutiveErrorCount++;
     _serverMetrics.addMeteredGlobalValue(ServerMeter.REALTIME_CONSUMPTION_EXCEPTIONS, 1L);
     _serverMetrics.addMeteredTableValue(_tableStreamName, ServerMeter.REALTIME_CONSUMPTION_EXCEPTIONS,
@@ -443,12 +451,8 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
           _consecutiveErrorCount, e);
       throw e;
     } else {
-      if (_shouldStop && (e instanceof InterruptedException || e.getCause() instanceof InterruptedException)) {
-        _segmentLogger.debug("Interrupted to stop consumption", e);
-      } else {
-        _segmentLogger.warn("Stream transient exception when fetching messages, retrying (count={})",
-            _consecutiveErrorCount, e);
-      }
+      _segmentLogger.warn("Stream transient exception when fetching messages, retrying (count={})",
+          _consecutiveErrorCount, e);
       Uninterruptibles.sleepUninterruptibly(1, TimeUnit.SECONDS);
       recreateStreamConsumer("Too many transient errors");
     }
