@@ -36,6 +36,7 @@ import javax.annotation.Nullable;
 import org.apache.commons.io.FileUtils;
 import org.apache.helix.HelixManager;
 import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
+import org.apache.pinot.common.metrics.ServerMeter;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.common.protocols.SegmentCompletionProtocol;
 import org.apache.pinot.common.utils.LLCSegmentName;
@@ -58,6 +59,7 @@ import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.metrics.PinotMetricUtils;
 import org.apache.pinot.spi.stream.LongMsgOffset;
 import org.apache.pinot.spi.stream.LongMsgOffsetFactory;
+import org.apache.pinot.spi.stream.PartitionGroupConsumer;
 import org.apache.pinot.spi.stream.PermanentConsumerException;
 import org.apache.pinot.spi.stream.StreamConfigProperties;
 import org.apache.pinot.spi.stream.StreamPartitionMsgOffset;
@@ -71,6 +73,8 @@ import org.testng.annotations.Test;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 
@@ -128,6 +132,14 @@ public class RealtimeSegmentDataManagerTest {
   private FakeRealtimeSegmentDataManager createFakeSegmentManager(boolean noUpsert, TimeSupplier timeSupplier,
       @Nullable String maxRows, @Nullable String maxDuration, @Nullable TableConfig tableConfig)
       throws Exception {
+    return createFakeSegmentManager(noUpsert, timeSupplier, maxRows, maxDuration, tableConfig,
+        new ServerMetrics(PinotMetricUtils.getPinotMetricsRegistry()));
+  }
+
+  private FakeRealtimeSegmentDataManager createFakeSegmentManager(boolean noUpsert, TimeSupplier timeSupplier,
+      @Nullable String maxRows, @Nullable String maxDuration, @Nullable TableConfig tableConfig,
+      ServerMetrics serverMetrics)
+      throws Exception {
     SegmentZKMetadata segmentZKMetadata = createZkMetadata();
     if (tableConfig == null) {
       tableConfig = createTableConfig();
@@ -152,7 +164,6 @@ public class RealtimeSegmentDataManagerTest {
     _partitionGroupIdToConsumerCoordinatorMap.putIfAbsent(PARTITION_GROUP_ID,
         new ConsumerCoordinator(false, tableDataManager));
     Schema schema = Fixtures.createSchema();
-    ServerMetrics serverMetrics = new ServerMetrics(PinotMetricUtils.getPinotMetricsRegistry());
     return new FakeRealtimeSegmentDataManager(segmentZKMetadata, tableConfig, tableDataManager,
         new File(TEMP_DIR, REALTIME_TABLE_NAME).getAbsolutePath(), schema, llcSegmentName,
         _partitionGroupIdToConsumerCoordinatorMap, serverMetrics, timeSupplier);
@@ -691,6 +702,44 @@ public class RealtimeSegmentDataManagerTest {
     field.set(segmentDataManager, hasMessagesFetched);
   }
 
+  // stop() interrupts the consumer thread, so a deliberate stop reaches handleTransientStreamErrors as an
+  // interrupt-caused exception from the stream consumer. It is not a stream error: it must not be metered, and it must
+  // not recreate the consumer (that close runs on the still-interrupted thread and fails).
+  @Test
+  public void testInterruptedToStopIsNotAConsumptionException()
+      throws Exception {
+    ServerMetrics serverMetrics = mock(ServerMetrics.class);
+    try (FakeRealtimeSegmentDataManager segmentDataManager =
+        createFakeSegmentManager(false, new TimeSupplier(), null, null, null, serverMetrics)) {
+      segmentDataManager.setShouldStop();
+      PartitionGroupConsumer consumer = segmentDataManager.getPartitionGroupConsumer();
+
+      segmentDataManager.invokeHandleTransientStreamErrors(new RuntimeException(new InterruptedException()));
+
+      Assert.assertSame(segmentDataManager.getPartitionGroupConsumer(), consumer,
+          "Stream consumer should not be recreated while stopping");
+      verify(serverMetrics, never()).addMeteredGlobalValue(ServerMeter.REALTIME_CONSUMPTION_EXCEPTIONS, 1L);
+    }
+  }
+
+  // The same exception is still a real consumption exception when it is not a deliberate stop.
+  @Test
+  public void testInterruptWithoutStopIsStillAConsumptionException()
+      throws Exception {
+    ServerMetrics serverMetrics = mock(ServerMetrics.class);
+    try (FakeRealtimeSegmentDataManager segmentDataManager =
+        createFakeSegmentManager(false, new TimeSupplier(), null, null, null, serverMetrics)) {
+      // Already at MAX_CONSECUTIVE_ERROR_COUNT, so the give-up branch runs and we skip the retry sleep and recreate.
+      segmentDataManager.setConsecutiveErrorCount(5);
+      RuntimeException error = new RuntimeException(new InterruptedException());
+
+      Assert.assertSame(Assert.expectThrows(RuntimeException.class,
+          () -> segmentDataManager.invokeHandleTransientStreamErrors(error)), error);
+
+      verify(serverMetrics).addMeteredGlobalValue(ServerMeter.REALTIME_CONSUMPTION_EXCEPTIONS, 1L);
+    }
+  }
+
   // If commit fails, make sure that we do not re-build the segment when we try to commit again.
   @Test
   public void testReuseOfBuiltSegment()
@@ -1141,7 +1190,7 @@ public class RealtimeSegmentDataManagerTest {
       }
     }
 
-    private void setShouldStop() {
+    public void setShouldStop() {
       try {
         _shouldStop.set(this, true);
       } catch (Exception e) {
@@ -1303,6 +1352,31 @@ public class RealtimeSegmentDataManagerTest {
         Assert.fail();
       }
       throw new RuntimeException("Cannot get here");
+    }
+
+    // Propagates the exception thrown by handleTransientStreamErrors instead of failing, so that callers can assert on
+    // the give-up path.
+    public void invokeHandleTransientStreamErrors(Exception e)
+        throws Exception {
+      Method handleTransientStreamErrors =
+          RealtimeSegmentDataManager.class.getDeclaredMethod("handleTransientStreamErrors", Exception.class);
+      handleTransientStreamErrors.setAccessible(true);
+      try {
+        handleTransientStreamErrors.invoke(this, e);
+      } catch (InvocationTargetException ite) {
+        throw (Exception) ite.getCause();
+      }
+    }
+
+    public PartitionGroupConsumer getPartitionGroupConsumer()
+        throws Exception {
+      Field field = RealtimeSegmentDataManager.class.getDeclaredField("_partitionGroupConsumer");
+      field.setAccessible(true);
+      return (PartitionGroupConsumer) field.get(this);
+    }
+
+    public void setConsecutiveErrorCount(int count) {
+      setInt(count, "_consecutiveErrorCount");
     }
 
     public void setSegmentMaxRowCount(int numRows) {
